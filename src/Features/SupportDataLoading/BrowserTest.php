@@ -6,6 +6,57 @@ use Livewire\Livewire;
 
 class BrowserTest extends \Tests\BrowserTestCase
 {
+    public function setUp(): void
+    {
+        parent::setUp();
+
+        @unlink(static::releasedRequestFile());
+        @unlink(static::heldRequestsFile());
+    }
+
+    // The tests below hold their Livewire request open on the server until the test releases it, so data-loading is
+    // asserted while a request is known to be in flight instead of racing a fixed sleep against Dusk's own timing...
+    public static function holdRequestUntilReleased()
+    {
+        file_put_contents(static::heldRequestsFile(), "held\n", FILE_APPEND | LOCK_EX);
+
+        // Give up eventually so a request that is never released can't block the test server forever...
+        $giveUpAt = microtime(true) + 10;
+
+        // Each release lets exactly one held request through...
+        while (! @unlink(static::releasedRequestFile()) && microtime(true) < $giveUpAt) {
+            usleep(10 * 1000);
+        }
+    }
+
+    public static function releaseHeldRequest()
+    {
+        // Not touch(): the held request may delete the file between touch()'s create and its timestamp update...
+        file_put_contents(static::releasedRequestFile(), '');
+
+        // Wait until the held request has taken the release, so it can't be left over for another request...
+        $giveUpAt = microtime(true) + 5;
+
+        while (file_exists(static::releasedRequestFile()) && microtime(true) < $giveUpAt) {
+            usleep(10 * 1000);
+        }
+    }
+
+    public static function heldRequestCount()
+    {
+        return count(@file(static::heldRequestsFile()) ?: []);
+    }
+
+    protected static function releasedRequestFile()
+    {
+        return sys_get_temp_dir().'/livewire-data-loading-released-request';
+    }
+
+    protected static function heldRequestsFile()
+    {
+        return sys_get_temp_dir().'/livewire-data-loading-held-requests';
+    }
+
     public function test_data_loading_follows_an_event_origin_into_a_different_listener_component()
     {
         Livewire::visit([
@@ -24,7 +75,7 @@ class BrowserTest extends \Tests\BrowserTestCase
                 #[\Livewire\Attributes\On('toast-action')]
                 public function handleToastAction()
                 {
-                    usleep(250 * 1000);
+                    BrowserTest::holdRequestUntilReleased();
                 }
 
                 public function render()
@@ -36,9 +87,13 @@ class BrowserTest extends \Tests\BrowserTestCase
         ->waitForLivewireToLoad()
         ->assertAttributeMissing('@toast-action', 'data-loading')
         ->click('@toast-action')
-        ->pause(10)
+        // Wait for the listener's request to reach the server (it is held there until released)...
+        ->waitUsing(5, 25, fn () => static::heldRequestCount() === 1)
         ->assertAttribute('@toast-action', 'data-loading', 'true')
-        ->pause(350)
+
+        // Let the request finish...
+        ->tap(fn () => static::releaseHeldRequest())
+        ->waitUntilMissing('[dusk="toast-action"][data-loading]')
         ->assertAttributeMissing('@toast-action', 'data-loading')
         ;
     }
@@ -48,7 +103,7 @@ class BrowserTest extends \Tests\BrowserTestCase
         Livewire::visit([
             new class extends \Livewire\Component {
                 public function hydrate() {
-                    usleep(250 * 1000); // 50ms
+                    BrowserTest::holdRequestUntilReleased();
                 }
                 public function render() { return <<<'HTML'
                 <div>
@@ -62,22 +117,24 @@ class BrowserTest extends \Tests\BrowserTestCase
         ->assertAttributeMissing('@refresh1', 'data-loading')
         ->assertAttributeMissing('@refresh2', 'data-loading')
         ->click('@refresh1')
-        // Wait for the first request to start...
-        ->pause(6)
+        // Wait for the first request to reach the server (it is held there until released)...
+        ->waitUsing(5, 25, fn () => static::heldRequestCount() === 1)
         ->assertAttribute('@refresh1', 'data-loading', 'true')
         ->assertAttributeMissing('@refresh2', 'data-loading')
 
-        // Wait for the first request to finish...
-        ->pause(350)
+        // Let the first request finish...
+        ->tap(fn () => static::releaseHeldRequest())
+        ->waitUntilMissing('[dusk="refresh1"][data-loading]')
 
         ->click('@refresh2')
-        // Wait for the second request to start...
-        ->pause(10)
+        // Wait for the second request to reach the server (it is held there until released)...
+        ->waitUsing(5, 25, fn () => static::heldRequestCount() === 2)
         ->assertAttributeMissing('@refresh1', 'data-loading')
         ->assertAttribute('@refresh2', 'data-loading', 'true')
 
-        // Wait for the second request to finish...
-        ->pause(350)
+        // Let the second request finish...
+        ->tap(fn () => static::releaseHeldRequest())
+        ->waitUntilMissing('[dusk="refresh2"][data-loading]')
 
         ->assertAttributeMissing('@refresh1', 'data-loading')
         ->assertAttributeMissing('@refresh2', 'data-loading')
@@ -89,11 +146,11 @@ class BrowserTest extends \Tests\BrowserTestCase
         Livewire::visit([
             new class extends \Livewire\Component {
                 public function slowRequest() {
-                    usleep(200 * 1000); // 500ms
+                    BrowserTest::holdRequestUntilReleased();
                 }
 
                 public function slowRequest2() {
-                    usleep(250 * 1000); // 500ms
+                    BrowserTest::holdRequestUntilReleased();
                 }
 
                 public function render() { return <<<'HTML'
@@ -110,21 +167,22 @@ class BrowserTest extends \Tests\BrowserTestCase
 
         ->click('@slow-request')
 
-        // Wait for the first request to start...
-        ->pause(10)
+        // Wait for the first request to reach the server (it is held there until released)...
+        ->waitUsing(5, 25, fn () => static::heldRequestCount() === 1)
         ->assertAttribute('@slow-request', 'data-loading', 'true')
         ->assertAttributeMissing('@slow-request2', 'data-loading')
 
-        // Wait for the first request to start...
-        ->pause(50)
-
-        // Trigger the second request...
+        // Trigger the second request while the first one is still running (Livewire sends it once the first finishes)...
         ->click('@slow-request2')
 
-        // Pause for a moment to ensure Livewire has removed the attribute...
-        ->pause(300)
+        // Let the first request finish, and wait for the second one to reach the server...
+        ->tap(fn () => static::releaseHeldRequest())
+        ->waitUsing(5, 25, fn () => static::heldRequestCount() === 2)
         ->assertAttributeMissing('@slow-request', 'data-loading')
         ->assertAttribute('@slow-request2', 'data-loading', 'true')
+
+        // Let the second request finish...
+        ->tap(fn () => static::releaseHeldRequest())
         ;
     }
 
@@ -133,7 +191,7 @@ class BrowserTest extends \Tests\BrowserTestCase
         Livewire::visit([
             new class extends \Livewire\Component {
                 public function slowRequest() {
-                    usleep(400 * 1000); // 500ms
+                    BrowserTest::holdRequestUntilReleased();
                 }
 
                 public function render() {
@@ -145,7 +203,7 @@ class BrowserTest extends \Tests\BrowserTestCase
                     @script
                     <script>
                         this.interceptMessage(({ message }) => {
-                            setTimeout(() => message.cancel(), 50)
+                            window.cancelMessage = () => message.cancel()
                         })
                     </script>
                     @endscript
@@ -158,13 +216,16 @@ class BrowserTest extends \Tests\BrowserTestCase
 
         ->click('@slow-request')
 
-        // Wait for the request to start...
-        ->pause(10)
+        // Wait for the request to reach the server (it is held there until released)...
+        ->waitUsing(5, 25, fn () => static::heldRequestCount() === 1)
         ->assertAttribute('@slow-request', 'data-loading', 'true')
 
-        // The interceptor cancels the request after 200ms...
-        ->pause(50)
+        // Cancel the request while it is still held on the server...
+        ->tap(fn ($browser) => $browser->script('window.cancelMessage()'))
         ->assertAttributeMissing('@slow-request', 'data-loading')
+
+        // Let the cancelled request finish on the server...
+        ->tap(fn () => static::releaseHeldRequest())
         ;
     }
 
